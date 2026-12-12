@@ -53,9 +53,8 @@ extern ArcadeOptions arcade_options;
  * after_load must repair them: the program may load at another address. */
 typedef struct { void *data; uint32_t size; } SaveRegion;
 #define SAVE_REGION(variable) {&(variable), (uint32_t)sizeof(variable)}
-typedef struct {
-    /* Bump when the regions or their types change: older saves then show
-     * as out of date instead of loading garbage. */
+typedef struct SaveHooks {
+    /* Bump for incompatible changes and register the previous layout below. */
     uint16_t version;
     const SaveRegion *regions;
     unsigned count;
@@ -75,6 +74,10 @@ typedef struct {
      * still load, with the trailing regions zeroed before after_load(). */
     const SaveRegion *appended;
     unsigned appended_count;
+    /* Older layouts in a linked list. Read into staging fields and convert
+     * them with migrate before the current game's after_load runs. */
+    const struct SaveHooks *legacy;
+    void (*migrate)(void);
 } SaveHooks;
 
 typedef struct {

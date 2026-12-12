@@ -1,6 +1,7 @@
 #include "savestate.h"
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -70,12 +71,23 @@ static uint32_t layout_of(const SaveHooks *hooks, unsigned count, uint32_t *payl
 
 static bool match_layout(const SaveHooks *hooks, uint32_t saved_layout, uint32_t saved_size, unsigned *count)
 {
-    uint32_t size;
-    *count = region_count(hooks);
-    if (layout_of(hooks, *count, &size) == saved_layout && size == saved_size) return true;
-    if (!hooks->appended_count) return false;
-    *count = base_region_count(hooks);
-    return layout_of(hooks, *count, &size) == saved_layout && size == saved_size;
+    for (unsigned n = region_count(hooks); ; --n) {
+        uint32_t size;
+        if (layout_of(hooks, n, &size) == saved_layout && size == saved_size) {
+            *count = n;
+            return true;
+        }
+        if (n == base_region_count(hooks)) return false;
+    }
+}
+
+static const SaveHooks *find_layout(const SaveHooks *hooks, unsigned version,
+                                    uint32_t layout, uint32_t size, unsigned *count)
+{
+    for (const SaveHooks *entry = hooks; entry; entry = entry->legacy)
+        if (entry->version == version && (entry == hooks || entry->migrate) &&
+            match_layout(entry, layout, size, count)) return entry;
+    return NULL;
 }
 
 static bool read_header(FILE *file, SlotHeader *header)
@@ -119,7 +131,7 @@ void save_slot_check(SlotInfo *slot, const SaveHooks *hooks)
 {
     if (slot->status != SLOT_OK) return;
     unsigned count;
-    if (!hooks || slot->game_version != hooks->version || !match_layout(hooks, slot->layout, slot->payload, &count))
+    if (!find_layout(hooks, slot->game_version, slot->layout, slot->payload, &count))
         slot->status = SLOT_OUTDATED;
 }
 
@@ -193,26 +205,34 @@ bool save_slot_write(unsigned slot, unsigned game_index, const SaveHooks *hooks)
 
 /* Open a slot and check everything that can be checked without touching
  * the game: header, version, layout, length and checksum. */
-static FILE *open_checked(unsigned slot, const SaveHooks *hooks, unsigned *count)
+static FILE *open_checked(unsigned slot, const SaveHooks *hooks, unsigned *count, const SaveHooks **layout,
+                          int expected_game, uint8_t **payload)
 {
     if (slot >= SAVE_SLOTS || !hooks) return NULL;
     FILE *file = open_slot(slot);
     if (!file) return NULL;
     SlotHeader header;
-    bool ok = read_header(file, &header) && header.format == SAVE_FORMAT &&
-              header.game_version == hooks->version && match_layout(hooks, header.layout, header.payload, count);
+    *layout = NULL;
+    if (read_header(file, &header) && header.format == SAVE_FORMAT &&
+        (expected_game < 0 || header.game == expected_game))
+        *layout = find_layout(hooks, header.game_version, header.layout, header.payload, count);
+    bool ok = *layout != NULL;
+    if (ok && payload) {
+        *payload = malloc(header.payload ? header.payload : 1);
+        ok = *payload != NULL;
+    }
     if (ok) {
-        static uint8_t chunk[4096];
+        uint8_t chunk[4096];
         uint32_t sum = 2166136261u, left = header.payload;
         while (ok && left) {
             uint32_t n = left < sizeof(chunk) ? left : (uint32_t)sizeof(chunk);
-            ok = fread(chunk, 1, n, file) == n;
-            sum = fnv(sum, chunk, n);
+            uint8_t *dest = payload ? *payload + (header.payload - left) : chunk;
+            ok = fread(dest, 1, n, file) == n;
+            if (ok) sum = fnv(sum, dest, n);
             left -= n;
         }
-        ok = ok && sum == header.checksum && fgetc(file) == EOF;
+        ok = ok && sum == header.checksum && fgetc(file) == EOF && !ferror(file);
     }
-    if (ok) ok = fseek(file, (long)sizeof(SlotHeader), SEEK_SET) == 0;
     if (!ok) {
         fclose(file);
         return NULL;
@@ -223,42 +243,42 @@ static FILE *open_checked(unsigned slot, const SaveHooks *hooks, unsigned *count
 bool save_slot_verify(unsigned slot, const SaveHooks *hooks)
 {
     unsigned count;
-    FILE *file = open_checked(slot, hooks, &count);
-    if (file) fclose(file);
-    return file != NULL;
+    const SaveHooks *layout;
+    FILE *file = open_checked(slot, hooks, &count, &layout, -1, NULL);
+    if (!file) return false;
+    fclose(file);
+    return true;
+}
+
+bool save_slot_restore(unsigned slot, int expected_game, const SaveHooks *hooks,
+                       void (*prepare)(void *), void *context)
+{
+    unsigned count;
+    const SaveHooks *layout;
+    uint8_t *payload = NULL;
+    FILE *file = open_checked(slot, hooks, &count, &layout, expected_game, &payload);
+    if (!file) {
+        free(payload);
+        return false;
+    }
+    fclose(file);
+    if (prepare) prepare(context);
+    const uint8_t *next = payload;
+    for (unsigned i = 0; i < count; ++i) {
+        const SaveRegion *part = region(layout, i);
+        memcpy(part->data, next, part->size);
+        next += part->size;
+    }
+    for (unsigned i = count; i < region_count(layout); ++i)
+        memset(region(layout, i)->data, 0, region(layout, i)->size);
+    free(payload);
+    if (layout != hooks) layout->migrate();
+    return true;
 }
 
 bool save_slot_read(unsigned slot, const SaveHooks *hooks)
 {
-    unsigned count;
-    FILE *file = open_checked(slot, hooks, &count);
-    if (!file) return false;
-    bool ok = true;
-    for (unsigned i = 0; ok && i < count; ++i)
-        ok = fread(region(hooks, i)->data, 1, region(hooks, i)->size, file) == region(hooks, i)->size;
-    if (ok)
-        for (unsigned i = count; i < region_count(hooks); ++i)
-            memset(region(hooks, i)->data, 0, region(hooks, i)->size);
-    fclose(file);
-    return ok;
-}
-
-unsigned save_slots_prune(const SaveHooks *const *hooks, unsigned game_count, char names[SAVE_SLOTS][24])
-{
-    SlotInfo slots[SAVE_SLOTS];
-    save_slots_scan(slots);
-    unsigned deleted = 0;
-    for (unsigned i = 0; i < SAVE_SLOTS; ++i) {
-        SlotInfo *slot = &slots[i];
-        if (slot->status == SLOT_OK)
-            save_slot_check(slot, slot->game < game_count ? hooks[slot->game] : NULL);
-        if (slot->status != SLOT_OUTDATED) continue;
-        memcpy(names[deleted], slot->name, 24);
-        names[deleted][23] = 0;
-        ++deleted;
-        save_slot_delete(i);
-    }
-    return deleted;
+    return save_slot_restore(slot, -1, hooks, NULL, NULL);
 }
 
 void save_slot_delete(unsigned slot)

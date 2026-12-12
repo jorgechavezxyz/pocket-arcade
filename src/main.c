@@ -417,25 +417,28 @@ bool save_clock(uint16_t *year, uint8_t *month, uint8_t *day, uint8_t *hour, uin
     return true;
 }
 
-/* Replace whatever is running with the game in a save slot. NULL when the
- * slot fails its checks (nothing has been touched then). */
+typedef struct {
+    const Game *game;
+    Difficulty difficulty;
+} SaveLoad;
+
+static void prepare_saved_game(void *context)
+{
+    const SaveLoad *load = context;
+    audio_cancel_pending();
+    celebrate_stop();
+    if (load->game->save->before_load) load->game->save->before_load();
+    else load->game->start(sceKernelGetSystemTimeLow(), load->difficulty);
+}
+
 static const Game *load_saved_game(unsigned slot, unsigned index, Difficulty difficulty)
 {
     if (index >= TITLE_GAME_COUNT || !games[index]->save) return NULL;
-    const Game *game = games[index];
-    const SaveHooks *hooks = game->save;
-    if (!save_slot_verify(slot, hooks)) return NULL;
-    audio_cancel_pending();
-    celebrate_stop();
-    if (hooks->before_load) hooks->before_load();
-    else game->start(sceKernelGetSystemTimeLow(), difficulty);
-    if (!save_slot_read(slot, hooks)) {
-        /* checked a moment ago, so only a failing card ends up here: play on from a fresh start */
-        game->start(sceKernelGetSystemTimeLow(), difficulty);
-        return game;
-    }
-    hooks->after_load();
-    return game;
+    SaveLoad load = {games[index], difficulty};
+    if (!save_slot_restore(slot, (int)index, load.game->save, prepare_saved_game, &load))
+        return NULL;
+    if (load.game->save->after_load) load.game->save->after_load();
+    return load.game;
 }
 
 static MenuAction move_menu_focus(MenuAction focus, unsigned direction, bool stats, bool restart, bool save)
@@ -559,27 +562,6 @@ int main(void)
         }
     }
 #endif
-    {
-        /* An update that changed a game's saved state: its old save states
-         * can't load any more, so they are deleted, and the player is told. */
-        const SaveHooks *hooks[TITLE_GAME_COUNT];
-        for (unsigned i = 0; i < TITLE_GAME_COUNT; ++i) hooks[i] = games[i] ? games[i]->save : NULL;
-        char names[SAVE_SLOTS][24];
-        unsigned gone = save_slots_prune(hooks, TITLE_GAME_COUNT, names);
-        if (gone) {
-            char which[96] = "";
-            for (unsigned i = 0; i < gone; ++i) {
-                size_t used = strlen(which);
-                snprintf(which + used, sizeof(which) - used, "%s%s", i ? ", " : "", names[i]);
-            }
-            const char *lines[3] = {
-                gone == 1 ? "A save state from the older version can't load" : "Save states from the older version can't load",
-                gone == 1 ? "in this one, so it was deleted:" : "in this one, so they were deleted:",
-                which,
-            };
-            save_panel_notice("Game updated", lines);
-        }
-    }
 #ifdef PERF_LOG
     unsigned last_present_vblank = (unsigned)sceDisplayGetVcount();
 #endif

@@ -41,12 +41,11 @@ bool save_slot_write(unsigned slot, unsigned game_index, const SaveHooks *hooks)
  * Nothing is changed unless the whole file checks out. */
 bool save_slot_verify(unsigned slot, const SaveHooks *hooks);
 bool save_slot_read(unsigned slot, const SaveHooks *hooks);
+/* Prepare the game only after staging and validating the complete payload.
+ * A negative expected_game lets callers inspect independent test layouts. */
+bool save_slot_restore(unsigned slot, int expected_game, const SaveHooks *hooks,
+                       void (*prepare)(void *), void *context);
 void save_slot_delete(unsigned slot);
-/* After an update: delete every slot this build can no longer load (made
- * by another version of its game's state, or of the save format). hooks is
- * indexed by TitleGame. Damaged slots are left alone. The names of the
- * deleted saves go in names; returns how many were deleted. */
-unsigned save_slots_prune(const SaveHooks *const *hooks, unsigned game_count, char names[SAVE_SLOTS][24]);
 /* "9 Dec 14:31", or "" without a date. */
 void save_slot_date(const SlotInfo *slot, char *text, unsigned size);
 

@@ -18,6 +18,13 @@ static unsigned score;
 static uint8_t board[64];
 static const SaveRegion regions[] = {SAVE_REGION(player), SAVE_REGION(score), SAVE_REGION(board)};
 static unsigned described;
+
+static void prepare(void *context)
+{
+    ++*(unsigned *)context;
+    score = 0;
+}
+
 static void describe(char *name, char *detail)
 {
     ++described;
@@ -28,6 +35,11 @@ static SaveHooks hooks = {.version = 3, .regions = regions, .count = 3, .describ
 
 /* the same game, a version later, with a bigger board */
 static uint8_t big_board[81];
+static void expand_board(void)
+{
+    memset(big_board, 0, sizeof(big_board));
+    memcpy(big_board, board, sizeof(board));
+}
 static const SaveRegion regions_v4[] = {SAVE_REGION(player), SAVE_REGION(score), SAVE_REGION(big_board)};
 static SaveHooks hooks_v4 = {.version = 4, .regions = regions_v4, .count = 3};
 static SaveHooks hooks_same_size = {.version = 3, .regions = regions_v4, .count = 2}; /* drops a region */
@@ -130,6 +142,13 @@ int main(void)
     CHECK(save_slot_write(2, 3, &extended));
     tail = other_b = 0;
     CHECK(save_slot_read(2, &extended) && tail == 73 && other_b == 42);
+    int later = 89;
+    const SaveRegion two_tails[] = {SAVE_REGION(tail), SAVE_REGION(later)};
+    SaveHooks latest = extended;
+    latest.appended = two_tails;
+    latest.appended_count = 2;
+    tail = 0;
+    CHECK(save_slot_read(2, &latest) && tail == 73 && later == 0);
 
     /* overwrite a slot with another game */
     fill(3);
@@ -178,26 +197,33 @@ int main(void)
     CHECK(slots[0].status == SLOT_EMPTY && slots[2].status == SLOT_EMPTY && slots[1].status == SLOT_OK);
     CHECK(!save_slot_write(3, 0, &hooks)); /* only three slots */
 
-    /* after an update: outdated slots are deleted and named, the rest kept */
-    CHECK(save_slot_write(0, 5, &hooks));    /* game 5, version 3: still current */
-    CHECK(save_slot_write(1, 2, &other));    /* game 2: its state changed below */
-    CHECK(save_slot_write(2, 5, &hooks));
-    corrupt("state3.sav", 140);              /* a bad body: loadable-looking, left alone */
-    const SaveHooks *now[6] = {NULL, NULL, &hooks_v4, NULL, NULL, &hooks};
-    char names[SAVE_SLOTS][24];
+    /* An incompatible save stays on disk and can still load with its original layout. */
+    fill(5);
+    CHECK(save_slot_write(0, 5, &hooks));
     save_slots_scan(slots);
-    char was[24];
-    memcpy(was, slots[1].name, sizeof(was));
-    unsigned gone = save_slots_prune(now, 6, names);
+    save_slot_check(&slots[0], &hooks_v4);
+    CHECK(slots[0].status == SLOT_OUTDATED);
+    CHECK(!save_slot_read(0, &hooks_v4));
+    CHECK(save_slot_read(0, &hooks) && score == 500);
+
+    /* Register a previous schema and migrate it without rewriting the slot. */
+    SaveHooks previous = hooks;
+    previous.migrate = expand_board;
+    SaveHooks current = hooks_v4;
+    current.legacy = &previous;
     save_slots_scan(slots);
-    CHECK(gone == 1);
-    CHECK(gone == 1 && !strcmp(names[0], was));
-    CHECK(slots[0].status == SLOT_OK && slots[1].status == SLOT_EMPTY && slots[2].status != SLOT_EMPTY);
-    /* a game no longer in the list counts as outdated too */
-    gone = save_slots_prune(now, 3, names);
-    save_slots_scan(slots);
-    CHECK(gone == 2 && slots[0].status == SLOT_EMPTY && slots[2].status == SLOT_EMPTY); /* both were game 5's */
-    CHECK(save_slots_prune(now, 6, names) == 0);
+    save_slot_check(&slots[0], &current);
+    CHECK(slots[0].status == SLOT_OK && save_slot_verify(0, &current));
+    memset(big_board, 99, sizeof(big_board));
+    CHECK(save_slot_read(0, &current) && big_board[0] == 5 &&
+          big_board[63] == 68 && big_board[64] == 0);
+    CHECK(save_slot_verify(0, &hooks));
+    unsigned prepared = 0;
+    CHECK(!save_slot_restore(0, 2, &current, prepare, &prepared) && prepared == 0);
+    CHECK(save_slot_restore(0, 5, &current, prepare, &prepared) && prepared == 1 && score == 500);
+    corrupt("state1.sav", 140);
+    big_board[0] = 99;
+    CHECK(!save_slot_restore(0, 5, &current, prepare, &prepared) && prepared == 1 && big_board[0] == 99);
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
